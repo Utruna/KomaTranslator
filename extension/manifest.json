@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "KomaTranslator",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "description": "Traduit en direct le texte des manhwa / manhua / manga (OCR dans le navigateur, sans serveur).",
   "permissions": [
     "storage",
