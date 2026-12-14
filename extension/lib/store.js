@@ -256,21 +256,27 @@
   // ── Ordre de traduction par série ──
   // Les images d'une même série passent l'une après l'autre dans la phase « contexte → traduction → historique »
   // (chacune voit les répliques de la précédente). Parmi celles qui attendent, la plus haute dans la page passe d'abord.
-  const seriesQueues = new Map(); // key → { busy, waiting: [{ pos, go }] }
+  const seriesQueues = new Map(); // key → { busy (places prises), waiting: [{ pos, go }] }
 
-  /** Attend son tour pour la série `key` (pos = position de l'image dans la page) → fonction `release()` à appeler à la fin. */
-  function acquire(key, pos = 0) {
+  /**
+   * Attend son tour pour la série `key` (pos = position de l'image dans la page) → fonction `release()` à appeler à la fin.
+   * `slots` images de la série peuvent passer en même temps (API distantes: requêtes parallèles), les plus hautes d'abord.
+   */
+  function acquire(key, pos = 0, slots = 1) {
     let q = seriesQueues.get(key);
-    if (!q) seriesQueues.set(key, (q = { busy: false, waiting: [] }));
+    if (!q) seriesQueues.set(key, (q = { busy: 0, waiting: [] }));
     return new Promise((resolve) => {
+      let done = false;
       const release = () => {
+        if (done) return;
+        done = true;
         const next = q.waiting.sort((a, b) => a.pos - b.pos).shift();
         if (next) next.go();
-        else { q.busy = false; seriesQueues.delete(key); }
+        else if (--q.busy === 0) seriesQueues.delete(key);
       };
       const go = () => resolve(release);
-      if (q.busy) q.waiting.push({ pos, go });
-      else { q.busy = true; go(); }
+      if (q.busy >= Math.max(1, slots)) q.waiting.push({ pos, go });
+      else { q.busy++; go(); }
     });
   }
 

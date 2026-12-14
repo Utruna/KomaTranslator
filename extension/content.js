@@ -21,6 +21,7 @@
   const tracked = new Set();   // images assez grandes, sous surveillance
   const failed = new Map();    // img → message, pour les échecs définitifs
   const freshNext = new Set(); // images à retraduire sans passer par le cache (Alt+Maj+clic)
+  let pageOnly = false;        // le serveur d'images refuse l'extension (403): les images sont prises depuis la page
 
   /** Remet l'image d'origine à l'écran (srcset et <source> compris), en gardant la traduction pour y revenir. */
   function showOriginal(img, st) {
@@ -78,15 +79,15 @@
   // puis celles juste en dessous; celles qu'on a dépassées passent en dernier.
   const near = new Set();
   const retries = new WeakMap();
-  const MAX_INFLIGHT = 2;
+  const MAX_INFLIGHT = 4; // une image en relecture n'en fait plus partie: la suivante démarre dès le brouillon
   let inflight = 0;
   let generation = 0; // augmente à chaque (ré)activation: les résultats des travaux plus anciens sont ignorés
 
-  /** Zone autour de l'écran où l'on prépare les images: 4000 px normalement, 700 px en mode économie (moins de jetons gaspillés). */
+  /** Zone autour de l'écran où l'on prépare les images: 10000 px normalement (≈ 8 pages de webtoon d'avance), 700 px en mode économie (moins de jetons gaspillés). */
   const makeIo = () => new IntersectionObserver((entries) => {
     for (const e of entries) e.isIntersecting ? near.add(e.target) : near.delete(e.target);
     pump();
-  }, { rootMargin: ECO ? "700px 0px" : "4000px 0px" });
+  }, { rootMargin: ECO ? "700px 0px" : "10000px 0px" });
   let io = makeIo();
   /** Reprend la surveillance de toutes les images (après une pause, un changement de mode...). */
   function rewatch() {
@@ -167,8 +168,21 @@
         const blob = await (await fetch(url)).blob();
         msg.bytes = await blobToB64(blob);
         msg.mime = blob.type;
+      } else if (pageOnly) { // ce site a déjà refusé l'extension: on ne retente pas, on prend l'image depuis la page
+        const blob = await pageImage(img, url);
+        if (blob) { msg.bytes = await blobToB64(blob); msg.mime = blob.type; }
       }
-      const res = await chrome.runtime.sendMessage(msg);
+      let res = await chrome.runtime.sendMessage(msg);
+      // Site qui refuse le téléchargement fait par l'extension (anti-hotlink, ex. comix.to): on prend l'image depuis la page
+      if (!res?.ok && !msg.bytes && /^image HTTP 40[13]\b/.test(res?.error || "") && gen === generation) {
+        const blob = await pageImage(img, url);
+        if (blob) {
+          pageOnly = true;
+          msg.bytes = await blobToB64(blob);
+          msg.mime = blob.type;
+          res = await chrome.runtime.sendMessage(msg);
+        }
+      }
       if (gen !== generation) return; // résultat d'avant le changement (ex. ancienne langue): ignoré, l'image est déjà relancée
       if (res?.cancelled) { state.delete(img); return; } // pause: l'image sera reprise plus tard
       if (!res?.ok) throw new Error(res?.error || "pas de réponse");
@@ -182,6 +196,7 @@
       st.res = res; // pour l'infobulle et les corrections
       attachInteractions(img);
       if (!originalView) showTranslated(img, st);
+      if (res.pending) awaitFinal(img, st, res.pending, gen); // brouillon affiché: la version relue le remplacera
     } catch (e) {
       if (gen !== generation) return;
       console.warn("[KomaTranslator]", url, e);
@@ -195,6 +210,26 @@
       st.busy = false;
       if (gen === generation) img.classList.remove("kt-busy"); // sinon c'est le nouveau travail qui gère l'image
     }
+  }
+
+  /**
+   * Attend la version relue d'une image affichée en brouillon, puis la redessine (sans bloquer l'image suivante).
+   * Les bulles corrigées à la main entre-temps (Alt+clic) gardent la correction.
+   */
+  async function awaitFinal(img, st, id, gen) {
+    const draft = st.res;
+    const res = await chrome.runtime.sendMessage({ type: "translateFinal", id }).catch(() => null);
+    if (!res?.ok || gen !== generation || state.get(img) !== st || st.res !== draft) return;
+    const edited = new Map(draft.data.blocks.filter((b) => b.edited).map((b) => [b.text, b.translation]));
+    const data = { ...res.data, blocks: res.data.blocks.map((b) => (edited.has(b.text) ? { ...b, translation: edited.get(b.text), edited: true } : b)) };
+    if (data.blocks.every((b, i) => b.translation === draft.data.blocks[i]?.translation)) return; // relecture sans changement
+    const old = st.translatedUrl, showing = img.src === old;
+    const out = await render(draft.image, data);
+    if (gen !== generation || state.get(img) !== st || st.translatedUrl !== old) { URL.revokeObjectURL(out); return; }
+    st.res = { ...draft, data };
+    st.translatedUrl = out;
+    if (showing) img.src = out;
+    URL.revokeObjectURL(old);
   }
 
   // ── Survol: texte d'origine · Alt+clic: corriger la traduction ──
@@ -221,34 +256,50 @@
       if (img.title !== t) img.title = t;
       img.style.cursor = b && ev.altKey ? "text" : "";
     });
-    img.addEventListener("click", async (ev) => {
-      if (!enabled || !ev.altKey) return;
-      if (ev.shiftKey) { ev.preventDefault(); ev.stopPropagation(); retranslateImg(img); return; }
-      const b = blockAt(img, ev);
-      if (!b) return;
-      ev.preventDefault();
-      ev.stopPropagation();
-      const fixed = prompt(`Original :\n${b.text}\n\nTraduction corrigée :`, b.translation);
-      if (fixed == null || fixed.trim() === b.translation) return;
-      b.translation = fixed.trim();
-      const st = state.get(img);
-      const out = await render(st.res.image, st.res.data);
-      URL.revokeObjectURL(st.translatedUrl);
-      st.translatedUrl = out;
-      img.src = out;
-      chrome.runtime.sendMessage({ type: "correct", page: location.href, text: b.text, translation: b.translation });
-    }, true);
   }
+
+  /** Image suivie sous le pointeur, même si le site a posé un calque transparent par-dessus. */
+  function imgAt(ev) {
+    if (ev.target?.tagName === "IMG" && tracked.has(ev.target)) return ev.target;
+    return document.elementsFromPoint(ev.clientX, ev.clientY).find((e) => e.tagName === "IMG" && tracked.has(e)) || null;
+  }
+
+  // Un seul écouteur pour toute la page: marche aussi sur les images en échec ou sans texte (pas encore traduites).
+  addEventListener("click", async (ev) => {
+    if (!enabled || !ev.altKey) return;
+    const img = imgAt(ev);
+    if (!img) return;
+    if (ev.shiftKey) { ev.preventDefault(); ev.stopPropagation(); retranslateImg(img); return; }
+    const b = blockAt(img, ev);
+    if (!b) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const fixed = prompt(`Original :\n${b.text}\n\nTraduction corrigée :`, b.translation);
+    if (fixed == null || fixed.trim() === b.translation) return;
+    b.translation = fixed.trim();
+    b.edited = true; // la version relue qui arrive après ne l'écrase pas (voir awaitFinal)
+    const st = state.get(img);
+    const out = await render(st.res.image, st.res.data);
+    URL.revokeObjectURL(st.translatedUrl);
+    st.translatedUrl = out;
+    img.src = out;
+    chrome.runtime.sendMessage({ type: "correct", page: location.href, text: b.text, translation: b.translation });
+  }, true);
 
   /** Retraduit une seule image sans utiliser le cache (Alt+Maj+clic). */
   function retranslateImg(img) {
     const st = state.get(img);
-    if (!st) return;
-    if (st.translatedUrl) { showOriginal(img, st); URL.revokeObjectURL(st.translatedUrl); }
+    if (st?.busy) return; // déjà en cours
+    const go = () => { near.add(img); pump(); };
+    const swap = !!st?.translatedUrl && img.src === st.translatedUrl; // la traduction est à l'écran: on remet l'original d'abord
+    if (st?.translatedUrl) { if (swap) showOriginal(img, st); URL.revokeObjectURL(st.translatedUrl); }
     state.delete(img);
     failed.delete(img);
+    retries.delete(img); // nouvelles reprises automatiques
+    img.removeAttribute("title");
     freshNext.add(img);
-    img.addEventListener("load", () => { near.add(img); pump(); }, { once: true });
+    if (swap) img.addEventListener("load", go, { once: true }); // l'original doit être rechargé avant l'envoi
+    else go(); // image en échec / sans texte / « voir l'original »: déjà affichée telle quelle
   }
 
   // ── Statistiques envoyées au menu (via le background) ──
@@ -427,6 +478,34 @@
     for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
     return new Blob([bytes], { type: mime });
   }
+  /**
+   * Récupère l'image depuis la page quand le serveur refuse l'extension: d'abord un téléchargement fait comme la page
+   * (même origine, mêmes cookies; content.fetch sous Firefox), puis une copie de l'image déjà affichée (canvas).
+   * @returns Blob ou null si rien n'a marché.
+   */
+  async function pageImage(img, url) {
+    const isImage = (b) => b && b.size > 0 && /^image\//.test(b.type);
+    for (const f of [globalThis.content?.fetch, fetch]) {
+      if (typeof f !== "function") continue;
+      try {
+        const r = await f(url, { credentials: "include", cache: "force-cache" });
+        if (r.ok) { const b = await r.blob(); if (isImage(b)) return b; }
+      } catch { /* suivant */ }
+    }
+    try {
+      if (!img.complete || !img.naturalWidth || (img.currentSrc || img.src) !== url) return null;
+      const c = document.createElement("canvas");
+      c.width = img.naturalWidth;
+      c.height = img.naturalHeight;
+      c.getContext("2d").drawImage(img, 0, 0);
+      const b = await new Promise((res) => c.toBlob(res, "image/png")); // lève une SecurityError si l'image est protégée (CORS)
+      return isImage(b) ? b : null;
+    } catch (e) {
+      console.warn("[KomaTranslator] image illisible depuis la page", url, e);
+      return null;
+    }
+  }
+
   function blobToB64(blob) {
     return new Promise((res, rej) => {
       const r = new FileReader();

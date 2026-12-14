@@ -56,3 +56,18 @@ test("bestCorrection: exacte, à la ponctuation près, ou proche pour les textes
   assert.equal(S.bestCorrection(c, "THE SKY IS BLUE TODAY AND BIRDS SING"), undefined);
   assert.equal(S.bestCorrection(c, "!!!"), undefined);
 });
+
+test("acquire: avec 2 places, deux images passent ensemble et la 3e attend", async () => {
+  const r1 = await S.acquire("par", 0, 2);
+  const r2 = await Promise.race([S.acquire("par", 10, 2), new Promise((r) => setTimeout(() => r("bloqué"), 50))]);
+  assert.equal(typeof r2, "function");
+  const third = S.acquire("par", 20, 2);
+  assert.equal(await Promise.race([third, new Promise((r) => setTimeout(() => r("bloqué"), 50))]), "bloqué");
+  r1();
+  assert.equal(typeof (await third), "function");
+  r1(); // double libération sans effet
+  r2(); (await third)();
+  const r = await Promise.race([S.acquire("par", 0, 1), new Promise((res) => setTimeout(() => res("bloqué"), 50))]);
+  assert.equal(typeof r, "function");
+  r();
+});

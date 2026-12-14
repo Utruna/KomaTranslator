@@ -246,3 +246,30 @@ test("consommation: un hook qui échoue ne casse pas la traduction", async () =>
   globalThis.fetch = async () => llmReply('{"1":"x"}');
   try { assert.deepEqual(await T.translateAll(["a"], "en", "fr", LLM), ["x"]); } finally { T.setUsageHook(null); }
 });
+
+test("translateAll (LLM + relecture): onDraft reçoit la première passe avant la relecture", async () => {
+  const seen = [];
+  globalThis.fetch = async (url, opts) => {
+    const content = JSON.parse(opts.body).messages[0].content;
+    const isReview = content.startsWith("You are proofreading");
+    seen.push(isReview ? "review" : "draft");
+    return llmReply(isReview ? '{"1": "Salut !", "2": "Au revoir."}' : '{"1": "Salut!", "2": "Au revoir."}');
+  };
+  const info = { onDraft: async (d) => seen.push(["onDraft", d]) };
+  const out = await T.translateAll(["Hi!", "Bye."], "en", "fr", { ...LLM, review: true }, {}, info);
+  assert.deepEqual(out, ["Salut !", "Au revoir."]);
+  assert.deepEqual(seen, ["draft", ["onDraft", ["Salut!", "Au revoir."]], "review"]);
+});
+
+test("translateAll (LLM sans relecture): onDraft n'est pas appelé", async () => {
+  globalThis.fetch = async () => llmReply('{"1": "un"}');
+  let called = false;
+  await T.translateAll(["a"], "en", "fr", LLM, {}, { onDraft: () => { called = true; } });
+  assert.equal(called, false);
+});
+
+test("ollamaCtx: 4096 pour une page normale, 8192 pour un gros prompt", () => {
+  const { ollamaCtx } = T._internals;
+  assert.equal(ollamaCtx("x".repeat(3000)), 4096);
+  assert.equal(ollamaCtx("x".repeat(6000)), 8192);
+});

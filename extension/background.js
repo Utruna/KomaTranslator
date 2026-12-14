@@ -10,11 +10,24 @@ if (IS_SW) importScripts("lib/translate.js", "lib/store.js", "presets.js");
 const DEFAULTS = { src: "auto", tgt: "fr", sites: {}, siteLangs: {} };
 // Réglages du traducteur (chrome.storage.local, clé "cfg"; les clés API ne sont donc jamais synchronisées): voir presets.js
 const CFG_DEFAULTS = KomaPresets.CFG_DEFAULTS;
-const MAX_PARALLEL = 2; // images traduites en même temps (l'OCR est de toute façon sérialisé)
+const MAX_PARALLEL = 5; // images en cours en même temps (OCR sérialisé; jusqu'à 3 traductions par API + l'OCR des suivantes)
 // À augmenter quand l'OCR (lignes, bulles, effacement) change: les pages déjà en cache sont refaites.
 // 2: lignes penchées, lignes serrées, queue des bulles. 3: morceaux d'une même ligne, ordre de lecture.
 // 4: sans dilatation, petites images agrandies (manga japonais vertical).
-const OCR_VERSION = 4;
+const OCR_VERSION = 5;
+
+/**
+ * Images d'une série traduites en même temps: 3 avec une API payante (ses serveurs traitent les requêtes en parallèle),
+ * 2 avec Ollama (traitées ensemble si OLLAMA_NUM_PARALLEL ≥ 2, sinon simplement mises en file par Ollama; contexte
+ * réduit à 4096 pour ne pas prendre plus de VRAM, voir ollamaCtx), 1 avec Gemini (palier gratuit limité en requêtes
+ * par minute) et Google. Contrepartie: une image ne voit pas forcément les répliques de celle juste au-dessus
+ * (le glossaire reste appliqué).
+ */
+function llmSlots(cfg) {
+  if (cfg.provider === "google") return 1;
+  if (cfg.provider === "ollama") return 2;
+  return KomaPresets.activeId(cfg) === "gemini" ? 1 : 3;
+}
 
 /** Fusionne valeurs par défaut + réglages enregistrés → { src, tgt, sites, cfg }. */
 async function getSettings() {
@@ -198,9 +211,10 @@ function providerSig(cfg) {
  * @param msg { url, pageUrl, pos } ou { bytes (base64), mime, pageUrl, pos } pour les images blob:/data:
  *   (pos = position verticale de l'image dans la page, sert à traduire dans l'ordre de lecture)
  * @returns { data: { width, height, blocks[] }, image: data-URL de l'image d'origine }
+ * @param onDraft(data, img) appelé avec la première passe du LLM quand la relecture est activée (avant le résultat final)
  *   Chaque bloc: texte d'origine, traduction, boîtes, couleurs, patch effacé (voir engine/ocr.js).
  */
-async function translate(msg) {
+async function translate(msg, onDraft) {
   if (pausedTabs.has(msg.tabId)) throw cancelled();
   const s = await getSettings();
   const src = srcFor(s, msg.host || hostOf(msg.pageUrl));
@@ -217,8 +231,13 @@ async function translate(msg) {
     const blocks = KomaTranslate.dropCredits(ocr.blocks);
     const t1 = performance.now();
     const texts = blocks.map((b) => b.text);
-    // Phase ordonnée par série: chaque image voit l'historique de la précédente (voir KomaStore.acquire)
-    const release = await KomaStore.acquire(skey, msg.pos ?? 0);
+    // Phase ordonnée par série: chaque image voit l'historique de la précédente (voir KomaStore.acquire).
+    // Avec relecture, le tour passe à l'image suivante dès la première passe: sa traduction (avec cet historique)
+    // tourne pendant la relecture de celle-ci, et la page affiche le brouillon sans attendre.
+    let released = false;
+    const lock = await KomaStore.acquire(skey, msg.pos ?? 0, llmSlots(s.cfg));
+    const release = () => { if (!released) { released = true; lock(); } };
+    let historyDone = false;
     try {
       if (pausedTabs.has(msg.tabId)) throw cancelled(); // mis en pause pendant l'attente: aucune dépense
       const ctx = await KomaStore.contextFor(skey, texts, s.tgt);
@@ -233,6 +252,14 @@ async function translate(msg) {
           KomaTranslate.setLastError(`Plafond du jour atteint (${spent.toFixed(1)} ¢ sur ${cfg.dailyCapCents} ¢) : repli sur Google`);
         }
       }
+      info.onDraft = async (draft) => {
+        if (!info.degraded && blocks.length) { await KomaStore.addHistory(skey, texts.map((t, i) => [t, draft[i], s.tgt])); historyDone = true; }
+        release();
+        if (onDraft) {
+          const dblocks = blocks.map((b, i) => ({ ...b, translation: draft[i] }));
+          onDraft(await withCorrections(skey, s.tgt, { width: ocr.width, height: ocr.height, blocks: dblocks }), img);
+        }
+      };
       const tr = await KomaTranslate.translateAll(texts, src, s.tgt, cfg, ctx, info);
       if (cfg.provider !== "google" && blocks.length) KomaStore.usageAdd(KomaPresets.activeId(cfg), { pages: 1 });
       blocks.forEach((b, i) => (b.translation = tr[i]));
@@ -241,7 +268,7 @@ async function translate(msg) {
         // repli ou bulle non traduite: affiché cette fois, mais ni mis en cache ni retenu comme contexte
         console.warn("[KomaTranslator] traduction dégradée, non mise en cache");
       } else {
-        if (blocks.length) await KomaStore.addHistory(skey, texts.map((t, i) => [t, tr[i], s.tgt]));
+        if (blocks.length && !historyDone) await KomaStore.addHistory(skey, texts.map((t, i) => [t, tr[i], s.tgt]));
         await KomaStore.cachePut(cacheKey, data);
       }
     } finally {
@@ -249,11 +276,22 @@ async function translate(msg) {
     }
     console.log(`[KomaTranslator] ${ocr.width}x${ocr.height}: ${blocks.length} bulles, OCR ${Math.round(t1 - t0)} ms, trad ${Math.round(performance.now() - t1)} ms`);
   }
-  // corrections manuelles de la série (toujours prioritaires, même sur le cache), seulement dans leur langue
-  const corrections = await KomaStore.correctionsFor(skey, s.tgt);
-  data = { ...data, blocks: data.blocks.map((b) => ({ ...b, translation: KomaStore.bestCorrection(corrections, b.text) ?? b.translation })) };
-  return { data, image: `data:${img.type};base64,${bufToB64(img.bytes)}` };
+  return { data: await withCorrections(skey, s.tgt, data), image: imageUrl(img) };
 }
+
+const imageUrl = (img) => `data:${img.type};base64,${bufToB64(img.bytes)}`;
+
+/** Corrections manuelles de la série (toujours prioritaires, même sur le cache), seulement dans leur langue. */
+async function withCorrections(skey, tgt, data) {
+  const corrections = await KomaStore.correctionsFor(skey, tgt);
+  return { ...data, blocks: data.blocks.map((b) => ({ ...b, translation: KomaStore.bestCorrection(corrections, b.text) ?? b.translation })) };
+}
+
+// ── Brouillons: la page reçoit la première passe tout de suite, puis redemande la version relue ──
+let draftSeq = 0;
+const finals = new Map(); // id → Promise du résultat final { data }
+/** Retire un résultat final que la page n'est jamais venue chercher (onglet fermé...). */
+const forgetLater = (id) => setTimeout(() => finals.delete(id), 5 * 60000);
 
 // ── Wiki ──
 /** Télécharge une page wiki et ne garde que son contenu (MediaWiki/Fandom), tronqué à 300 ko. */
@@ -401,10 +439,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const tabId = sender.tab?.id;
     msg.tabId = tabId;
     badge(tabId, +1);
-    schedule(() => withKeepAlive(() => translate(msg)), tabId)
-      .then((res) => sendResponse({ ok: true, ...res }))
-      .catch((e) => sendResponse({ ok: false, error: String(e.message || e), cancelled: !!e.cancelled }))
+    // Avec relecture: la page reçoit d'abord le brouillon (+ un numéro « pending »), puis vient chercher le final avec translateFinal
+    let pendingId = 0, settle;
+    const onDraft = (data, img) => {
+      pendingId = ++draftSeq;
+      finals.set(pendingId, new Promise((r) => { settle = r; }));
+      forgetLater(pendingId);
+      sendResponse({ ok: true, data, image: imageUrl(img), pending: pendingId });
+    };
+    schedule(() => withKeepAlive(() => translate(msg, onDraft)), tabId)
+      .then((res) => (pendingId ? settle({ ok: true, data: res.data }) : sendResponse({ ok: true, ...res })))
+      .catch((e) => {
+        const err = { ok: false, error: String(e.message || e), cancelled: !!e.cancelled };
+        if (pendingId) settle(err); else sendResponse(err);
+      })
       .finally(() => badge(tabId, -1));
+    return true;
+  }
+  if (msg.type === "translateFinal") {
+    const p = finals.get(msg.id);
+    if (!p) { sendResponse({ ok: false, error: "résultat final introuvable" }); return false; }
+    p.then((r) => { finals.delete(msg.id); sendResponse(r); });
     return true;
   }
   const h = HANDLERS[msg.type];

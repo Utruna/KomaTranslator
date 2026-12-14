@@ -176,6 +176,13 @@
   // Température 0: la même bulle donne la même traduction (cohérence d'un passage à l'autre).
   /** keep_alive d'Ollama: durée (« 5m », « 30s »), ou nombre de secondes (« 0 » libère tout de suite, « -1 » garde toujours). */
   const keepAlive = (v) => (/^-?\d+$/.test(String(v ?? "").trim()) ? Number(v) : String(v || "").trim() || "5m");
+  /**
+   * Contexte Ollama d'une requête: 4096 jetons suffisent pour une page (≈ 1000 jetons de prompt + la réponse).
+   * Ollama réserve ce contexte en VRAM pour chaque requête simultanée: 2 × 4096 occupent autant qu'1 × 8192.
+   * Une page plus grosse (glossaire chargé, beaucoup de bulles) passe à 8192 (Ollama recharge alors le modèle, rare).
+   * Estimation prudente: 3 caractères par jeton pour le prompt, autant pour la réponse, + 500 de marge.
+   */
+  const ollamaCtx = (text) => (Math.ceil(text.length / 3) * 2 + 500 <= 4096 ? 4096 : 8192);
   /** Envoie le prompt au fournisseur choisi (ollama | openai | anthropic) et renvoie le JSON de la réponse. */
   async function llmJson(text, cfg, { numCtx } = {}) {
     const p = cfg.provider;
@@ -188,7 +195,7 @@
           model: cfg.ollamaModel || "qwen3.5:latest",
           messages: [{ role: "user", content: text }],
           format: "json", stream: false, think: false, keep_alive: keepAlive(cfg.ollamaKeepAlive),
-          options: { temperature: 0, num_ctx: numCtx || 8192 },
+          options: { temperature: 0, num_ctx: numCtx || ollamaCtx(text) },
         }),
       });
       if (r.status === 403) throw new Error("Ollama refuse l'extension (403) : définir OLLAMA_ORIGINS, voir les options");
@@ -328,6 +335,7 @@
    * (l'erreur est alors gardée dans self.KomaLastError pour le popup).
    * `info.degraded` passe à true si le résultat n'est pas celui attendu (repli, bulle non traduite):
    * l'appelant ne doit alors ni le mettre en cache ni le retenir comme contexte.
+   * `info.onDraft(traductions)`: appelé (et attendu) avec la première passe du LLM, avant la relecture, si elle est activée.
    */
   async function translateAll(texts, src, tgt, cfg, ctx = {}, info = {}) {
     if (!texts.length) return [];
@@ -354,6 +362,8 @@
           missing.forEach((i, k) => { result[i] = fb[k]; });
         }
         let final = result;
+        // Première passe prête: l'appelant peut l'afficher (et passer à l'image suivante) pendant la relecture
+        if (cfg.review && info.onDraft) await info.onDraft(result.slice());
         if (cfg.review) final = await review(texts, final, tgt, cfg);
         return await enforceGlossary(texts, final, src, tgt, cfg, c);
       } catch (e) {
@@ -365,5 +375,5 @@
     return google(texts, src, tgt, info);
   }
 
-  self.KomaTranslate = { translateAll, llmJson, fetchTimeout, dropCredits, setLastError, setUsageHook, PROMPT_VERSION, LANG_NAMES, similarity, _internals: { decaps, extractJson, similarity, mentions } };
+  self.KomaTranslate = { translateAll, llmJson, fetchTimeout, dropCredits, setLastError, setUsageHook, PROMPT_VERSION, LANG_NAMES, similarity, _internals: { ollamaCtx, decaps, extractJson, similarity, mentions } };
 })();

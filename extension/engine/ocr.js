@@ -23,7 +23,7 @@
     if (!ortReady) {
       ortReady = Promise.resolve().then(() => {
         ort.env.wasm.wasmPaths = base();
-        ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
+        ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(8, navigator.hardwareConcurrency || 2) : 1; // 8 threads: -15 % vs 4; au-delà, rien
         ort.env.wasm.proxy = false;
         ort.env.logLevel = "error";
       });
@@ -40,6 +40,49 @@
         }));
     }
     return sessions[name];
+  }
+
+  // ── Inférence: multi-thread dans ce contexte si isolé (Chrome), sinon pool de Workers à un thread (Firefox) ──
+  // Mesuré (Chromium, 4 pages empilées 800×4332): 1 thread 3,1 s; 4 threads 1,3 s.
+  const POOL_SIZE = self.crossOriginIsolated || typeof Worker === "undefined" ? 0
+    : Math.max(1, Math.min(4, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
+  let pool = null, poolSeq = 0, localChain = Promise.resolve();
+  const poolWaiting = new Map(); // id → { resolve, reject }
+  function getPool() {
+    if (!pool) {
+      pool = Array.from({ length: POOL_SIZE }, () => {
+        const w = new Worker(base() + "ort-worker.js");
+        w.postMessage({ init: base() });
+        w.busy = 0;
+        w.onmessage = ({ data: m }) => {
+          w.busy--;
+          const p = poolWaiting.get(m.id);
+          poolWaiting.delete(m.id);
+          if (m.error) p.reject(new Error(m.error)); else p.resolve({ data: m.data, dims: m.dims });
+        };
+        return w;
+      });
+    }
+    return pool;
+  }
+  /** Lance un modèle sur un tenseur float32 → { data, dims } de la première sortie. */
+  async function runModel(name, data, dims) {
+    if (!POOL_SIZE) { // ici, une inférence à la fois (ORT ne supporte pas les run() concurrents); elle est multi-thread si isolé
+      const p = localChain.then(async () => {
+        const sess = await session(name);
+        const t = (await sess.run({ [sess.inputNames[0]]: new ort.Tensor("float32", data, dims) }))[sess.outputNames[0]];
+        return { data: t.data, dims: t.dims };
+      });
+      localChain = p.catch(() => {});
+      return p;
+    }
+    const w = getPool().reduce((a, b) => (b.busy < a.busy ? b : a)); // le Worker le moins chargé
+    w.busy++;
+    const id = ++poolSeq;
+    return new Promise((resolve, reject) => {
+      poolWaiting.set(id, { resolve, reject });
+      w.postMessage({ id, model: name, data, dims }, [data.buffer]);
+    });
   }
 
   async function dict(name, nClasses) {
@@ -101,9 +144,7 @@
     const rw = Math.max(32, Math.round((w * ratio) / 32) * 32);
     const rh = Math.max(32, Math.round((th * ratio) / 32) * 32);
     const rgba = resample(img, 0, y0, w, th, rw, rh);
-    const sess = await session("det");
-    const out = await sess.run({ [sess.inputNames[0]]: new ort.Tensor("float32", toTensor(rgba, rw, rh), [1, 3, rh, rw]) });
-    const prob = out[sess.outputNames[0]].data; // [1,1,rh,rw]
+    const prob = (await runModel("det", toTensor(rgba, rw, rh), [1, 3, rh, rw])).data; // [1,1,rh,rw]
 
     // binarisation, sans dilatation: une dilatation 2x2 soude les colonnes verticales serrées du manga japonais
     // (3 px d'écart) en une zone illisible. Testé sur webtoons et manga: lecture égale ou meilleure sans.
@@ -158,31 +199,170 @@
     return boxes;
   }
 
+  /**
+   * Sépare les colonnes verticales soudées par le détecteur (manga japonais: deux colonnes d'une bulle à 3-5 px d'écart
+   * ne forment qu'une boîte, illisible). Profil d'encre colonne par colonne de pixels: chaque bande d'encre séparée
+   * par du blanc est une colonne. N'accepte la découpe que si chaque morceau ressemble à une colonne de texte
+   * (au moins deux fois plus haute que large), sinon la boîte reste entière (texte horizontal, dessin…).
+   * Les bandes étroites (furigana) ne sont pas lues: elles ne sont dans la boîte d'aucune colonne.
+   */
+  function splitColumns(img, box) {
+    const [x0, y0, x1, y1] = box;
+    const w = x1 - x0, h = y1 - y0;
+    if (h < w || w < 8) return [box];
+    const { data, width } = img;
+    const gray = (x, y) => { const i = (y * width + x) * 4; return (data[i] + data[i + 1] + data[i + 2]) / 3; };
+    const border = [];
+    for (let x = x0; x < x1; x++) border.push(gray(x, y0), gray(x, y1 - 1));
+    for (let y = y0; y < y1; y++) border.push(gray(x0, y), gray(x1 - 1, y));
+    const bg = median(border);
+    const ink = new Uint8Array(w * h), prof = new Int32Array(w);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      if (Math.abs(gray(x0 + x, y0 + y) - bg) > 80) { ink[y * w + x] = 1; prof[x]++; }
+    }
+    // bandes d'encre; deux bandes à moins de 2 px font partie du même caractère
+    const bands = [];
+    for (let x = 0; x < w;) {
+      if (prof[x] <= Math.max(1, 0.02 * h)) { x++; continue; }
+      let e = x;
+      while (e < w && prof[e] > Math.max(1, 0.02 * h)) e++;
+      const last = bands[bands.length - 1];
+      if (last && x - last.a1 < 2) last.a1 = e; else bands.push({ a0: x, a1: e });
+      x = e;
+    }
+    if (bands.length < 2) return [box];
+    for (const b of bands) { // hauteur réelle de l'encre de la bande
+      b.top = h; b.bot = 0;
+      for (let y = 0; y < h; y++) for (let x = b.a0; x < b.a1; x++) if (ink[y * w + x]) { if (y < b.top) b.top = y; if (y > b.bot) b.bot = y; break; }
+    }
+    const wmax = Math.max(...bands.map((b) => b.a1 - b.a0));
+    const cols = bands.filter((b) => b.a1 - b.a0 >= 0.6 * wmax);
+    if (cols.length < 2 || cols.some((b) => b.bot - b.top + 1 < 1.8 * (b.a1 - b.a0))) return [box];
+    // bornes = milieu de l'espace avec la bande voisine (furigana comprises: elles restent hors des colonnes)
+    return cols.map((b) => {
+      const k = bands.indexOf(b), prev = bands[k - 1], next = bands[k + 1];
+      const L = prev ? (prev.a1 + b.a0) >> 1 : 0, R = next ? (b.a1 + next.a0) >> 1 : w;
+      return [x0 + L, y0, x0 + R, y1];
+    });
+  }
+
+  /**
+   * Colonne verticale → ligne horizontale de caractères debout, pour le modèle de reconnaissance (entraîné sur du
+   * texte horizontal). La colonne est coupée en cases aux espaces entre caractères, puis les cases sont posées côte
+   * à côte. Pivoter toute la colonne de 90° couche les caractères: le modèle perd alors les petits kana (っ ゃ ょ),
+   * le ー et les (han)dakuten. Mesuré sur 59 colonnes de 4 pages de manga: 16 % d'erreurs par caractère en pivotant,
+   * 6 % en empilant.
+   * → { data: RGBA, width, height } ou null (aucune encre: la colonne sera pivotée comme avant).
+   */
+  function stackColumn(img, box) {
+    const { data, width } = img;
+    const [x0, y0, x1, y1] = box;
+    const w = x1 - x0, h = y1 - y0;
+    const gray = (x, y) => { const i = ((y0 + y) * width + x0 + x) * 4; return (data[i] + data[i + 1] + data[i + 2]) / 3; };
+    const border = [];
+    for (let x = 0; x < w; x++) border.push(gray(x, 0), gray(x, h - 1));
+    for (let y = 0; y < h; y++) border.push(gray(0, y), gray(w - 1, y));
+    const bg = median(border);
+    const ink = new Uint8Array(w * h), prof = new Int32Array(w);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (Math.abs(gray(x, y) - bg) > 80) { ink[y * w + x] = 1; prof[x]++; }
+    // bande d'encre principale: le contour de la bulle, la colonne voisine ou les furigana restent dehors
+    const bands = [];
+    for (let x = 0; x < w;) {
+      if (prof[x] <= Math.max(1, 0.02 * h)) { x++; continue; }
+      let e = x, sum = 0;
+      while (e < w && prof[e] > Math.max(1, 0.02 * h)) sum += prof[e++];
+      const last = bands[bands.length - 1];
+      if (last && x - last.a1 < 2) { last.a1 = e; last.sum += sum; } else bands.push({ a0: x, a1: e, sum });
+      x = e;
+    }
+    if (!bands.length) return null;
+    const main = bands.reduce((p, q) => (q.sum > p.sum ? q : p));
+    const a0 = Math.max(0, main.a0 - 1), a1 = Math.min(w, main.a1 + 1), cw = a1 - a0;
+    const inkAt = (x, y) => ink[y * w + a0 + x];
+    // couleur du fond: médiane des pixels sans encre de la bande
+    const bgc = [[], [], []];
+    for (let y = 0; y < h; y++) for (let x = 0; x < cw; x++) if (!inkAt(x, y)) {
+      const i = ((y0 + y) * width + x0 + a0 + x) * 4;
+      bgc[0].push(data[i]); bgc[1].push(data[i + 1]); bgc[2].push(data[i + 2]);
+    }
+    const fill = bgc[0].length ? bgc.map(median) : [255, 255, 255];
+    // cases: suites de rangées avec de l'encre, regroupées tant qu'elles tiennent dans un carré (un caractère en
+    // plusieurs morceaux: 三, う, dakuten…); une suite trop haute (caractères collés) est coupée en parts égales.
+    const rowInk = (y) => { for (let x = 0; x < cw; x++) if (inkAt(x, y)) return true; return false; };
+    const segs = [];
+    for (let y = 0; y < h;) {
+      if (!rowInk(y)) { y++; continue; }
+      let e = y;
+      while (e < h && rowInk(e)) e++;
+      const last = segs[segs.length - 1];
+      if (last && e - last[0] <= 1.05 * cw) last[1] = e; else segs.push([y, e]);
+      y = e;
+    }
+    const cells = [];
+    for (const [a, b] of segs) {
+      const n = Math.max(1, Math.round((b - a) / (1.05 * cw)));
+      for (let q = 0; q < n; q++) cells.push([a + Math.floor(((b - a) * q) / n), a + Math.floor(((b - a) * (q + 1)) / n)]);
+    }
+    if (!cells.length) return null;
+    const S = cw, pad = Math.max(1, Math.floor(cw * 0.2)), step = cw + pad;
+    const W = cells.length * step;
+    const out = new Uint8ClampedArray(W * S * 4);
+    for (let i = 0; i < W * S; i++) { out[i * 4] = fill[0]; out[i * 4 + 1] = fill[1]; out[i * 4 + 2] = fill[2]; out[i * 4 + 3] = 255; }
+    const put = (dx, dy, sx, sy) => {
+      const o = (dy * W + dx) * 4, i = ((y0 + sy) * width + x0 + a0 + sx) * 4;
+      out[o] = data[i]; out[o + 1] = data[i + 1]; out[o + 2] = data[i + 2];
+    };
+    cells.forEach(([a, b], k) => {
+      const ox = k * step, ih = b - a;
+      let ix0 = cw, ix1 = -1, everyRow = true;
+      for (let y = a; y < b; y++) {
+        let any = false;
+        for (let x = 0; x < cw; x++) if (inkAt(x, y)) { any = true; if (x < ix0) ix0 = x; if (x > ix1) ix1 = x; }
+        if (!any) everyRow = false;
+      }
+      const iw = ix1 - ix0 + 1;
+      if (ix1 >= 0 && iw <= 0.3 * cw && ih > 0.6 * cw && everyRow) {
+        // trait vertical plein (ー, 〜, ︙ des colonnes): couché, comme il s'écrit à l'horizontale
+        const rh = Math.min(iw, S), rw = Math.min(ih, cw), oy = (S - rh) >> 1, oxx = (cw - rw) >> 1;
+        for (let r = 0; r < rh; r++) for (let c = 0; c < rw; c++) put(ox + oxx + c, oy + r, ix0 + r, b - 1 - c);
+      } else {
+        const ch = Math.min(ih, S), oy = (S - ch) >> 1;
+        for (let r = 0; r < ch; r++) for (let x = 0; x < cw; x++) put(ox + x, oy + r, x, a + r);
+      }
+    });
+    return { data: out, width: W, height: S };
+  }
+
   // ── Reconnaissance (CTC) ───────────────────────────────────────────────
-  /** Lit le texte d'une boîte (colonnes verticales pivotées de 90°) → { text, score moyen }. */
+  /** Lit le texte d'une boîte (colonnes verticales: caractères empilés à l'horizontale) → { text, score moyen }. */
   async function recognize(img, box, recName) {
     const [x0, y0, x1, y1] = box;
     const cw = x1 - x0, ch = y1 - y0;
     if (cw < 2 || ch < 2) return { text: "", score: 0 };
-    const vertical = ch / cw >= 1.5; // colonne verticale → rotation 90° anti-horaire
-    const srcW = vertical ? ch : cw, srcH = vertical ? cw : ch;
+    let vertical = ch / cw >= 1.5;
+    const stacked = vertical ? stackColumn(img, box) : null;
+    let src = img.canvas, sx = x0, sy = y0, sw = cw, sh = ch;
+    if (stacked) {
+      src = new OffscreenCanvas(stacked.width, stacked.height);
+      src.getContext("2d").putImageData(new ImageData(stacked.data, stacked.width, stacked.height), 0, 0);
+      sx = sy = 0; sw = stacked.width; sh = stacked.height; vertical = false;
+    }
+    const srcW = vertical ? sh : sw, srcH = vertical ? sw : sh;
     const rw = Math.max(1, Math.ceil(REC_H * (srcW / srcH)));
     const padW = Math.max(320, rw);
     const c = new OffscreenCanvas(rw, REC_H);
     const ctx = c.getContext("2d", { willReadFrequently: true });
     if (vertical) {
-      const s = REC_H / cw;
-      // (x, y) → (y, cw - x) puis mise à l'échelle
-      ctx.setTransform(0, -s, (rw / ch), 0, 0, cw * s);
+      // repli sans encre détectée: colonne pivotée de 90° anti-horaire, (x, y) → (y, cw - x) puis mise à l'échelle
+      const s = REC_H / sw;
+      ctx.setTransform(0, -s, (rw / sh), 0, 0, sw * s);
     } else {
-      ctx.setTransform(rw / cw, 0, 0, REC_H / ch, 0, 0);
+      ctx.setTransform(rw / sw, 0, 0, REC_H / sh, 0, 0);
     }
-    ctx.drawImage(img.canvas, x0, y0, cw, ch, 0, 0, cw, ch);
+    ctx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
     const rgba = ctx.getImageData(0, 0, rw, REC_H).data;
 
-    const sess = await session(recName);
-    const out = await sess.run({ [sess.inputNames[0]]: new ort.Tensor("float32", toTensor(rgba, rw, REC_H, padW), [1, 3, REC_H, padW]) });
-    const t = out[sess.outputNames[0]];
+    const t = await runModel(recName, toTensor(rgba, rw, REC_H, padW), [1, 3, REC_H, padW]);
     const [, T, C] = t.dims;
     const chars = await dict(recName, C);
     let text = "", probSum = 0, kept = 0, prev = -1;
@@ -193,7 +373,17 @@
       if (best !== 0 && best !== prev) { text += chars[best] ?? ""; probSum += bp; kept++; }
       prev = best;
     }
-    return { text: text.trim(), score: kept ? probSum / kept : 0 };
+    return { text: stacked ? verticalText(text) : text.trim(), score: kept ? probSum / kept : 0 };
+  }
+
+  /**
+   * Nettoie le texte d'une colonne empilée: pas d'espaces (japonais / chinois), et les points de suspension verticaux
+   * (︙, lus « ： », « ：. », « ：・ ») redeviennent « … »; un point isolé est du bruit (le japonais écrit 。).
+   */
+  function verticalText(text) {
+    return text.replace(/\s+/g, "")
+      .replace(/[：:]+[.．・·•‥…]*|[.．・·•‥…]{2,}/g, "…")
+      .replace(/(^|[^.0-9])[.．·•](?![.0-9])/g, "$1");
   }
 
   // ── Lecture complète (tranches) ────────────────────────────────────────
@@ -245,20 +435,23 @@
     // (Deux lignes voisines et serrées d'une bulle se recouvrent aussi beaucoup: il ne faut pas en jeter une.)
     const isDup = (box, l) => l.tile !== tile && iou(box, l.box) > 0.4
       && Math.abs((box[1] + box[3]) - (l.box[1] + l.box[3])) / 2 < 0.4 * Math.min(box[3] - box[1], l.box[3] - l.box[1]);
-    for (const [y0, y1] of tiles(img.height)) {
-      tile++;
-      if (blankTile(img, y0, y1)) continue;
+    // Détection de toutes les tranches en parallèle (pool de Workers), puis dédoublonnage dans l'ordre des tranches,
+    // puis lecture de toutes les lignes en parallèle: même résultat qu'en série.
+    const all = [...tiles(img.height)];
+    const dets = await Promise.all(all.map(([y0, y1]) => (blankTile(img, y0, y1) ? [] : detect(img, y0, y1 - y0))));
+    for (let k = 0; k < all.length; k++) {
+      const [y0, y1] = all[k];
+      tile = k + 1;
       const first = y0 === 0, last = y1 >= img.height;
-      const boxes = await detect(img, y0, y1 - y0);
-      for (const [bx0, by0, bx1, by1] of boxes) {
+      for (const [bx0, by0, bx1, by1] of dets[k]) {
         // lignes coupées par le bord d'une tranche: une autre tranche les verra entières
         if ((!first && by0 <= 3) || (!last && by1 >= y1 - y0 - 3)) continue;
         const box = [bx0, by0 + y0, bx1, by1 + y0];
         if (lines.some((l) => isDup(box, l))) continue;
-        const { text, score } = await recognize(img, box, recName);
-        lines.push({ box, text, score, tile });
+        for (const col of splitColumns(img, box)) lines.push({ box: col, tile });
       }
     }
+    await Promise.all(lines.map(async (l) => Object.assign(l, await recognize(img, l.box, recName))));
     return lines.filter((l) => l.score >= MIN_SCORE && l.text && MEANINGFUL.test(l.text)
       && !(l.text.length === 1 && /^[\x00-\x7f]$/.test(l.text)))
       .map(({ box, text, score }) => ({ box, text, score }));
@@ -572,6 +765,7 @@
   }
 
   async function warmup() {
+    if (POOL_SIZE) { getPool(); return; } // chaque Worker précharge ses modèles dès son démarrage
     await Promise.all([session("det"), session("rec_ch")]);
   }
 
@@ -580,7 +774,7 @@
   const serial = (fn) => (...a) => { const p = chain.then(() => fn(...a)); chain = p.catch(() => {}); return p; };
 
   self.KomaOCR = {
-    _internals: { sameBlock, groupBlocks, joinLines, cleanBlock, withAlpha }, // pour les tests
+    _internals: { sameBlock, groupBlocks, joinLines, cleanBlock, withAlpha, splitColumns, stackColumn, verticalText }, // pour les tests
     analyze: serial(analyze),
     warmup: serial(warmup),
     readLines: serial(async (blob, lang) => readLines(await decode(blob), lang)),

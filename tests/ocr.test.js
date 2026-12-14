@@ -96,3 +96,57 @@ test("lignes très penchées empilées: ordre de haut en bas, pas côte à côte
   ];
   assert.deepEqual(texts(groupBlocks(lines, false)), ["OUTNUMBERED? IVE NEVER FEARED THE ODDS!"]);
 });
+
+// Image blanche avec des rectangles sombres [x0, y0, x1, y1]
+function inkImage(w, h, rects) {
+  const data = new Uint8ClampedArray(w * h * 4).fill(255);
+  for (const [x0, y0, x1, y1] of rects)
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = (y * w + x) * 4; data[i] = data[i + 1] = data[i + 2] = 20; }
+  return { data, width: w, height: h };
+}
+
+test("splitColumns: deux colonnes japonaises soudées par le détecteur sont séparées (page 34)", () => {
+  const { splitColumns } = self.KomaOCR._internals;
+  // deux colonnes de 20 px, 4 px d'écart, et des furigana étroites à droite de la seconde
+  const img = inkImage(100, 200, [[20, 20, 40, 150], [44, 20, 64, 120], [67, 30, 71, 60]]);
+  const cols = splitColumns(img, [15, 15, 76, 155]);
+  assert.equal(cols.length, 2, JSON.stringify(cols));
+  assert.ok(cols[0][2] <= 44 && cols[1][0] >= 40, JSON.stringify(cols));
+  assert.ok(cols[1][2] <= 67, "les furigana ne sont pas dans la colonne: " + JSON.stringify(cols));
+});
+
+test("splitColumns: texte horizontal et colonne seule restent entiers", () => {
+  const { splitColumns } = self.KomaOCR._internals;
+  // « it's »: lettres séparées par des espaces, boîte plus large que haute
+  const word = inkImage(100, 60, [[10, 10, 14, 40], [18, 15, 24, 40], [28, 10, 31, 18], [35, 22, 50, 40]]);
+  assert.deepEqual(splitColumns(word, [5, 5, 55, 45]), [[5, 5, 55, 45]]);
+  // une seule colonne
+  const col = inkImage(60, 200, [[20, 20, 40, 150]]);
+  assert.deepEqual(splitColumns(col, [15, 15, 45, 155]), [[15, 15, 45, 155]]);
+});
+
+test("stackColumn: une colonne devient une ligne de caractères debout, le ー vertical est couché", () => {
+  const { stackColumn } = self.KomaOCR._internals;
+  // colonne de 20 px: deux « caractères » carrés, un trait vertical (ー), un carré; 4 px entre chaque
+  const img = inkImage(60, 140, [[20, 10, 40, 30], [20, 34, 40, 54], [28, 58, 32, 76], [20, 80, 40, 100]]);
+  const s = stackColumn(img, [15, 5, 45, 105]);
+  const cw = 22, step = cw + 4; // bande d'encre 20 px + 1 px de chaque côté, espace = 20 % de la case
+  assert.equal(s.height, cw);
+  assert.equal(s.width, 4 * step, "4 cases");
+  const dark = (x, y) => s.data[(y * s.width + x) * 4] < 100;
+  // 3e case: trait couché → horizontal au milieu de la case, pas vertical
+  const mid = s.height >> 1, cx = 2 * step;
+  assert.ok(dark(cx + 4, mid) && dark(cx + 15, mid), "trait horizontal");
+  assert.ok(!dark(cx + 11, 1) && !dark(cx + 11, s.height - 2), "plus de trait vertical");
+  assert.equal(stackColumn(inkImage(60, 140, []), [15, 5, 45, 105]), null, "sans encre: pas d'empilement");
+});
+
+test("verticalText: points de suspension verticaux et bruit des colonnes empilées", () => {
+  const { verticalText } = self.KomaOCR._internals;
+  const cases = {
+    "だったかな：.": "だったかな…", "んですが：": "んですが…", "なんだから：.": "なんだから…",
+    "指と指：": "指と指…", "：・あーあ": "…あーあ", "いっぱい.": "いっぱい", "平 気平 気": "平気平気",
+    "500缶なかった": "500缶なかった", "そうなの!?": "そうなの!?",
+  };
+  for (const [inp, out] of Object.entries(cases)) assert.equal(verticalText(inp), out, inp);
+});
