@@ -4,11 +4,59 @@
 (() => {
   const LANG_NAMES = {
     fr: "French", en: "English", es: "Spanish", de: "German", it: "Italian", pt: "Portuguese",
-    zh: "Chinese", ja: "Japanese", ko: "Korean", auto: "the source language",
+    zh: "Chinese", ja: "Japanese", ko: "Korean", id: "Indonesian", auto: "the source language",
   };
 
+  // ── Langue source en mode « auto »: devinée d'après le texte de la page ──
+  // Mots très fréquents (en minuscules) de chaque langue à écriture latine; un mot se termine par « -nya » en indonésien.
+  const COMMON_WORDS = {
+    id: "yang dan di ini itu aku kau kamu dia ia kita kami mereka tidak tak bukan sudah udah akan bisa ada untuk dengan dari ke apa kenapa saja aja juga lagi karena tapi kalau jadi sangat harus mau kok sih dong deh nih saya anda kalian begitu nggak gak sini sana belum sekarang benar seperti",
+    en: "the and you i is are was to of it that what this not my your we he she they be have do don't me with for on in no i'm it's",
+    es: "el la los las que de y no es un una por para con lo me te se mi tu pero qué está yo",
+    fr: "le la les de et que je tu il elle est pas un une des ce qui on vous nous mais c'est",
+    pt: "o os as que de e não é um uma para com você eu ele ela mas está",
+    de: "der die das und ich du er sie es ist nicht ein eine zu was wir ihr mit",
+    it: "il lo che di e non è un una per con io tu lui lei ma sono",
+  };
+  const WORD_SETS = Object.fromEntries(Object.entries(COMMON_WORDS).map(([k, v]) => [k, new Set(v.split(" "))]));
+  /**
+   * Devine la langue des bulles d'une page → code (ja, ko, zh, id, en…) ou "auto" si le texte ne suffit pas.
+   * Écritures asiatiques: kana → japonais, hangul → coréen, sinon idéogrammes → chinois.
+   * Écriture latine: la langue dont les mots courants sont les plus nombreux, avec une avance nette.
+   */
+  function detectLang(texts) {
+    const all = texts.join(" ");
+    const count = (re) => (all.match(re) || []).length;
+    const kana = count(/[\u3040-\u30ff]/g), hangul = count(/[\uac00-\ud7af\u1100-\u11ff]/g), han = count(/[\u4e00-\u9fff]/g);
+    if (hangul >= 2 && hangul >= kana + han) return "ko";
+    if (kana >= 2) return "ja";
+    if (han >= 2) return "zh";
+    const words = all.toLowerCase().match(/[\p{L}']+/gu) || [];
+    const score = Object.fromEntries(Object.keys(WORD_SETS).map((k) => [k, 0]));
+    for (const w of words) {
+      for (const k in WORD_SETS) if (WORD_SETS[k].has(w)) score[k]++;
+      if (w.length > 4 && w.endsWith("nya")) score.id++;
+    }
+    const [[best, b], [, second]] = Object.entries(score).sort((x, y) => y[1] - x[1]);
+    return b >= 3 && b >= 1.5 * second ? best : "auto";
+  }
+
+  /** Consignes propres à la langue source (pièges connus), rédigées pour la langue cible T. */
+  const SOURCE_NOTES = {
+    id: (T) => [
+      `- Indonesian pronouns have NO gender: 'dia', 'ia' and the suffix '-nya' mean he / she / him / her / his / its. Decide each time from the story context, the glossary notes (male / female), the previous lines and the rest of the page; never default to masculine.`,
+      "- Indonesian nouns have no gender either ('kakak', 'adik', 'saudara', 'teman', 'orang itu', 'anak itu'): pick the gender from context. 'Pria' / 'laki-laki' = man, 'wanita' / 'perempuan' / 'gadis' = woman / girl.",
+      `- Formality: 'Anda', 'saya', 'Tuan', 'Nona', 'Nyonya' are polite (in French: 'vous'); 'kau', 'kamu', 'aku', 'gue', 'lo' are familiar (in French: 'tu'). 'Kalian' = you (plural). 'Kita' = we including the listener, 'kami' = we excluding the listener.`,
+      "- Particles 'kok', 'sih', 'dong', 'deh', 'lho', 'loh', 'kan', 'ya', 'nih', 'tuh' only add tone: render the nuance, never translate them literally.",
+      "- Informal words: nggak / gak / ga / enggak = not, udah = sudah, aja = saja, banget = very, emang = indeed, gimana = how, makasih = thanks, bener = true. Doubled words ('orang-orang', 'gerak-gerik') mark a plural or a repetition.",
+      `- Titles: 'Kak' / 'Kakak' (older sibling, or polite to someone a bit older), 'Bang' / 'Mas' (older man), 'Mbak' (older woman), 'Tuan' (Sir / Master), 'Nona' (Miss): render them naturally in ${T} or drop them, don't keep them untranslated.`,
+    ],
+  };
+  // Langues cibles où adjectifs, participes et noms s'accordent en genre
+  const GENDERED = new Set(["fr", "es", "it", "pt", "de"]);
+
   // ── Crédits / pubs de scantrad: ni effacés ni traduits ──
-  const CREDITS = /(https?:\/\/|www\.|\w\.(com|net|org|io|gg|me|xyz|to|cc|fr)\b|discord|patreon|ko-?fi|paypal|\b\w+ ?scans\b|\bscantrad|read (the )?(latest|this|new|more)? ?chapters? (on|at)|translat(or|ed by)|proofread|typeset|clean(er|ed by)|\braw provider)/i;
+  const CREDITS = /(https?:\/\/|www\.|\w\.(com|net|org|io|gg|me|xyz|to|cc|fr|site|id|info|top|online|club|link)\b|^\W*[a-z0-9]{4,} (site|com|net)\W*$|discord|patreon|ko-?fi|paypal|\b\w+ ?scans\b|\bscantrad|read (the )?(latest|this|new|more)? ?chapters? (on|at)|translat(or|ed by)|proofread|typeset|clean(er|ed by)|\braw provider)/i;
 
   /**
    * Retire les blocs de crédits, et aussi leurs fragments sur la même rangée: l'OCR coupe parfois une ligne
@@ -45,7 +93,7 @@
   }
 
   // À augmenter quand le prompt ou le traitement change: invalide le cache des pages déjà traduites.
-  const PROMPT_VERSION = 2;
+  const PROMPT_VERSION = 3;
 
   // Consommation: le background branche ici une fonction qui reçoit { cfg, tin, tout } après chaque appel LLM réussi.
   let usageHook = null;
@@ -127,7 +175,7 @@
       "Rules:",
       "- The items are the text blocks of ONE comic page, in reading order: use them as context for each other.",
       "- Write natural spoken dialogue with properly conjugated verbs (never telegraphic or infinitive-style).",
-      "- OCR may contain small errors: guess the intended meaning.",
+      "- OCR may contain small errors: guess the intended meaning. A word cut at a line end with a hyphen ('ME- MANJATKAN', 'PENGERTIAN- NYA') is ONE word.",
       "- Always translate everything, including short interjections. Keep stutters, e.g. 'H-help!' → 'À-à l'aide !', 'W-what?' → 'Q-quoi ?'.",
       "- Commands shouted at someone stay imperatives addressed to that person ('Die!' → 'Meurs !').",
       "- Adapt interjections to the target language instead of copying them (e.g. in French: 'Yeah!' → 'Ouais !', battle cry 'Yah!/Haa!' → 'Haaa !', 'Huh?' → 'Hein ?', 'Ugh' → 'Argh').",
@@ -135,6 +183,8 @@
       "- Keep names and terms consistent with the glossary and previous lines.",
       "- Each item is a separate bubble: translate it in place, never move words from one item to another, even if a sentence continues in the next item.",
     ];
+    if (GENDERED.has(tgt)) p.push(`- ${T} marks gender (adjectives, past participles, nouns): work out who speaks and who is addressed or mentioned, and their gender, from the story context, glossary notes and previous lines; keep each character's gender consistent from page to page.`);
+    if (SOURCE_NOTES[src]) p.push(...SOURCE_NOTES[src](T));
     if (ctx.lowercased) p.push("- The source was in ALL CAPS and was lowercased automatically: some proper names may appear in lowercase (e.g. 'ye wuxian'). Recognize them and keep them as capitalized names.");
     if (ctx.strict) p.push("- MANDATORY: in a previous attempt the glossary renderings below were NOT applied. Use them exactly, character for character, wherever the term appears.");
     if (ctx.summary) p.push("", "STORY CONTEXT:", ctx.summary);
@@ -343,6 +393,8 @@
     const dec = texts.map((t) => decaps(t, names));
     const c = { ...ctx, lowercased: dec.some((t, i) => t !== texts[i]) };
     texts = dec;
+    // mode auto: la langue devinée sert au prompt (consignes propres à la langue) et à Google
+    if (src === "auto") { src = detectLang(texts); info.src = src; }
     if (cfg.provider && cfg.provider !== "google") {
       try {
         const result = await llmBatch(texts, src, tgt, cfg, c);
@@ -375,5 +427,5 @@
     return google(texts, src, tgt, info);
   }
 
-  self.KomaTranslate = { translateAll, llmJson, fetchTimeout, dropCredits, setLastError, setUsageHook, PROMPT_VERSION, LANG_NAMES, similarity, _internals: { ollamaCtx, decaps, extractJson, similarity, mentions } };
+  self.KomaTranslate = { translateAll, llmJson, fetchTimeout, dropCredits, setLastError, setUsageHook, PROMPT_VERSION, LANG_NAMES, similarity, detectLang, _internals: { ollamaCtx, decaps, extractJson, similarity, mentions } };
 })();

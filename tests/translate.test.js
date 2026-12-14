@@ -273,3 +273,30 @@ test("ollamaCtx: 4096 pour une page normale, 8192 pour un gros prompt", () => {
   assert.equal(ollamaCtx("x".repeat(3000)), 4096);
   assert.equal(ollamaCtx("x".repeat(6000)), 8192);
 });
+
+test("detectLang: indonésien, anglais, écritures asiatiques, texte trop court", () => {
+  const id = ["JADI KALI INI MOHON PENGERTIAN- NYA.", "KALAU KALIAN SUDAH ADA JANJI LAIN,", "AKU SUNGGUH BERHARAP KALIAN BISA", "BUKAN MASALAH BESAR KOK."];
+  assert.equal(T.detectLang(id), "id");
+  assert.equal(T.detectLang(["IT'S OVER FOR YOU.", "GIVE UP...", "AND PAY FOR YOUR SINS WITH YOUR BODIES.", "WOULD YOU KINDLY RESTRAIN THESE TWO"]), "en");
+  assert.equal(T.detectLang(["ギフト『無限ガチヤ」レベル9999", "の仲間達を手に入れて"]), "ja");
+  assert.equal(T.detectLang(["你要去哪里", "我不知道"]), "zh");
+  assert.equal(T.detectLang(["안녕하세요", "뭐라고?"]), "ko");
+  assert.equal(T.detectLang(["HUH?", "!!"]), "auto");
+});
+
+test("translateAll: en mode auto, la langue devinée passe dans le prompt avec ses consignes", async () => {
+  let sent = "";
+  globalThis.fetch = async (url, opts) => { sent = JSON.parse(opts.body).messages[0].content; return llmReply('{"1":"a","2":"b","3":"c"}'); };
+  const info = {};
+  await T.translateAll(["AKU TIDAK ENAK MENOLAK TAWARAN", "DAN DIA TAMPAKNYA BISA MENYEMBUNYIKANNYA", "KENAPA BEGITU?"], "auto", "fr", LLM, {}, info);
+  assert.equal(info.src, "id");
+  assert.match(sent, /from Indonesian into natural, fluent French/);
+  assert.match(sent, /'dia', 'ia' and the suffix '-nya'/);
+  assert.match(sent, /French marks gender/);
+});
+
+test("dropCredits: filigrane « xxx.site » et sa version mal lue « xxx site »", () => {
+  const b = (text, y) => ({ text, box: [0, y, 100, y + 20] });
+  const out = T.dropCredits([b("Qestnanga.site", 0), b("BENAR.", 200), b("Westnauga site", 400), b("THE SITE", 600)]);
+  assert.deepEqual(out.map((x) => x.text), ["BENAR.", "THE SITE"]);
+});
